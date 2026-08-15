@@ -1,0 +1,117 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>微博更新推送 · 订阅分组管理</title>
+    <link rel="stylesheet" href="./style.css" />
+  </head>
+  <body>
+    <main class="page-shell">
+      <header>
+        <div>
+          <p class="eyebrow">微博更新推送</p>
+          <h1>订阅分组管理</h1>
+          <p class="subtitle">统一管理 Cookie 登录凭据、监控博主、会话订阅范围，以及热搜和每日总结。</p>
+        </div>
+      </header>
+
+      <section class="hint-card">
+        <strong>使用顺序：</strong>
+        先在下方添加要监控的微博 UID 或主页链接；再将这些博主分配给会话。请在实际接收推送的目标群聊或私聊发送 <code>/weibo_umo</code>，这里只粘贴命令返回的完整会话 ID；不要填写平台原始群号、QQ 群号或用户号，也不要在 ID 后附加 <code>: *</code> 或微博 UID，接收范围请在本页选择。
+      </section>
+
+      <section class="cookie-card">
+        <div class="section-heading cookie-heading">
+          <div><h2>🔐 Cookie 登录凭据</h2><p>从 m.weibo.cn 浏览器请求头复制 Cookie，粘贴后自动解析、验证；也可在这里快速更新失效凭据。</p></div>
+          <div class="cookie-actions">
+            <button id="cookie-parse" class="button secondary" type="button">解析并验证</button>
+            <button id="cookie-save" class="button primary" type="button">验证通过后保存</button>
+          </div>
+        </div>
+        <textarea id="cookie-input" aria-label="微博 Cookie" rows="3" placeholder="在此粘贴完整 Cookie，支持包含 'Cookie: ' 前缀、多行或 JSON 引号形式。所有 Cookie 均不会回显明文。"></textarea>
+        <div id="cookie-current" class="cookie-current" hidden>
+          <span>当前凭据（掩码）</span><code id="cookie-current-masked"></code>
+          <small id="cookie-current-meta"></small>
+        </div>
+        <div id="cookie-result" class="cookie-result" hidden></div>
+      </section>
+
+      <section class="runtime-card">
+        <div class="section-heading runtime-heading">
+          <div><h2>运行状态</h2><p>状态由后台监控任务更新；下次时间为预计的下一轮检查时间。</p></div>
+          <button id="export-config" class="button secondary" type="button">复制配置备份命令</button>
+        </div>
+        <div class="runtime-grid">
+          <div class="runtime-item"><span>上次微博推送</span><strong id="last-push-time">暂无记录</strong></div>
+          <div class="runtime-item"><span>下次微博检查（预计）</span><strong id="next-push-time">等待监控任务启动</strong></div>
+          <div class="runtime-item cookie-runtime"><span>Cookie 状态</span><strong><i id="cookie-status-dot" class="status-dot status-unknown"></i><span id="cookie-status">待验证</span></strong><small id="cookie-checked-at"></small></div>
+        </div>
+        <div id="weibo-readiness" class="readiness-notice" hidden>
+          <strong id="weibo-readiness-title"></strong>
+          <ul id="weibo-readiness-issues"></ul>
+        </div>
+      </section>
+
+      <section class="monitor-card">
+        <div class="section-heading">
+          <div><h2>监控博主</h2><p>支持纯数字 UID、`weibo.com/u/UID` 或 `weibo.com/n/用户名` 主页链接。</p></div>
+          <div class="add-monitor"><input id="monitor-input" aria-label="微博 UID 或主页链接" placeholder="输入微博 UID 或主页链接" /><button id="add-monitor" class="button secondary" type="button">添加博主</button></div>
+        </div>
+        <div id="monitor-list" class="monitor-list"></div>
+        <p id="monitor-empty" class="empty-state">尚未添加监控博主；保存后插件不会抓取微博动态。</p>
+      </section>
+
+      <section id="invalid-section" class="invalid-section" hidden>
+        <h2>需要修复的旧配置</h2>
+        <p>这些记录没有被自动删除。请在原插件配置中修复，或在此页面重新添加正确的会话后确认移除它们。</p>
+        <div id="invalid-list"></div>
+      </section>
+
+      <section class="table-card">
+        <div class="mapping-toolbar">
+          <h2>会话订阅分组</h2>
+          <button id="add-row" class="button secondary" type="button">+ 添加会话</button>
+        </div>
+        <div class="table-header">
+          <span>会话 ID</span><span>微博接收范围</span><span>订阅博主</span><span>附加推送</span><span>操作</span>
+        </div>
+        <div id="rows" class="rows"></div>
+        <p id="empty-state" class="empty-state">暂无订阅分组。添加会话后，监控消息才会被推送。</p>
+      </section>
+
+      <footer>
+        <p id="status" role="status" aria-live="polite"></p>
+        <button id="save" class="button primary" type="button">保存订阅分组</button>
+      </footer>
+
+      <section class="stats-card">
+        <div class="stats-heading">
+          <div><h2>📊 推送统计</h2><p>统计正文成功送达至少一个会话的微博，不包含热搜和初始化快照。</p></div>
+          <strong id="stats-total">今日 0 条</strong>
+        </div>
+        <div id="stats-days" class="stats-days" aria-label="统计日期"></div>
+        <div class="stats-content">
+          <div class="stats-panel"><h3>🕒 时段分布</h3><div id="hourly-chart" class="hourly-chart"></div></div>
+          <div class="stats-panel"><h3>🏆 博主排行</h3><ol id="account-ranking" class="account-ranking"></ol><p id="ranking-empty" class="stats-empty">该日尚无微博推送记录。</p></div>
+        </div>
+      </section>
+    </main>
+    <template id="row-template">
+      <article class="mapping-row">
+        <input class="session-id" aria-label="会话 ID" placeholder="例如：aiocqhttp:GroupMessage:123456" />
+        <select class="mode" aria-label="接收范围">
+          <option value="all">全部微博博主</option>
+          <option value="uids">仅指定博主</option>
+        </select>
+        <div class="uid-checklist" role="group" aria-label="订阅博主"></div>
+        <div class="deliveries">
+          <label><input class="receive-hotsearch" type="checkbox" /> 热搜</label>
+          <label><input class="receive-daily-summary" type="checkbox" /> 每日总结</label>
+        </div>
+        <button class="remove" type="button" aria-label="删除此会话">删除</button>
+      </article>
+    </template>
+    <script type="module" src="./app.js"></script>
+  </body>
+</html>

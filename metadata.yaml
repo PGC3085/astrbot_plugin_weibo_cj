@@ -1,0 +1,12 @@
+name: astrbot_plugin_weibo_cj
+display_name: 微博更新推送
+desc: 监控微博用户更新并推送到指定会话，支持 Cookie WebUI 管理、订阅分组、热搜榜、图片视频与每日总结。
+author: weibo-cj
+version: v1.0.0
+repo: ""
+support_platforms:
+  - aiocqhttp
+  - telegram
+  - discord
+  - kook
+  - lark
