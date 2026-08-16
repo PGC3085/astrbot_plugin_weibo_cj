@@ -4394,6 +4394,7 @@ class WeiboMonitor(Star):
     async def _process_monitor_cycle(
         self, urls: List[str], base_req_interval: int, req_jitter: int, msg_format: str
     ):
+        startup_cycle_clean = True
         for i, url in enumerate(urls):
             try:
                 await self._maybe_anti_ban_rest()
@@ -4420,6 +4421,7 @@ class WeiboMonitor(Star):
 
                 uid = await self.parse_uid(url)
                 if not uid:
+                    startup_cycle_clean = False
                     self.plugin_logger.warning(
                         f"WeiboMonitor: 无法解析URL {url}，已跳过"
                     )
@@ -4451,11 +4453,14 @@ class WeiboMonitor(Star):
                         f"WeiboMonitor: UID {uid} 没有可推送的目标会话"
                     )
             except Exception as e:
+                startup_cycle_clean = False
                 self._register_api_error()
                 self.plugin_logger.error(f"WeiboMonitor: 检查URL {url} 时出错: {e}")
 
-        # 本轮自动检查结束：后续轮次恢复正常增量推送。
-        self._startup_seed_phase = False
+        # 本轮自动检查没有遗漏/异常时，启动首轮静默期结束；
+        # 否则保留静默期，未成功同步的 UID 下轮继续只入库不推送。
+        if startup_cycle_clean:
+            self._startup_seed_phase = False
 
     async def _push_consumer(self):
         """后台推送消费者：持续从队列取出待推送微博，逐条发送。
