@@ -334,6 +334,8 @@ function renderMonitors() {
     testButton.type = "button";
     testButton.className = "test-push";
     testButton.textContent = "推送测试";
+    testButton.disabled = !account?.uid;
+    if (!account?.uid) testButton.title = "待首次抓取解析出 UID 后可用";
     testButton.addEventListener("click", () => testPush(account?.uid || "", testButton));
     const remove = document.createElement("button");
     remove.type = "button";

@@ -47,14 +47,12 @@ class WeiboDatabase:
 
     def __init__(self, db_path: str | Path) -> None:
         self.db_path = Path(db_path)
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._conn: sqlite3.Connection | None = None
 
-    def init(self) -> None:
-        """Open the database and create tables (idempotent)."""
-        with self._lock:
-            if self._conn is not None:
-                return
+    def _ensure_conn_locked(self) -> sqlite3.Connection:
+        """Open the connection if needed; caller must already hold ``_lock``."""
+        if self._conn is None:
             self.db_path.parent.mkdir(parents=True, exist_ok=True)
             self._conn = sqlite3.connect(
                 str(self.db_path), timeout=30, check_same_thread=False
@@ -62,6 +60,12 @@ class WeiboDatabase:
             self._conn.execute("PRAGMA journal_mode=WAL")
             self._conn.executescript(_DDL)
             self._conn.commit()
+        return self._conn
+
+    def init(self) -> None:
+        """Open the database and create tables (idempotent)."""
+        with self._lock:
+            self._ensure_conn_locked()
 
     def close(self) -> None:
         """Close the underlying connection (idempotent)."""
@@ -93,71 +97,69 @@ class WeiboDatabase:
         }
 
     def _upsert_sync(self, uid: str, posts: list[dict[str, Any]]) -> int:
-        if self._conn is None:
-            self.init()
-        conn = self._conn
-        assert conn is not None
         stored = 0
         with self._lock:
-            for raw_post in posts:
-                row = self._normalize_post(raw_post)
-                if not row:
-                    continue
-                if not row["uid"]:
-                    row["uid"] = uid
+            conn = self._ensure_conn_locked()
+            try:
+                for raw_post in posts:
+                    row = self._normalize_post(raw_post)
+                    if not row:
+                        continue
+                    if not row["uid"]:
+                        row["uid"] = uid
+                    conn.execute(
+                        """
+                        INSERT INTO weibo_posts (
+                            uid, post_id, bid, username, text, created_at, link,
+                            image_urls_json, fetched_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(uid, post_id) DO UPDATE SET
+                            bid = excluded.bid,
+                            username = excluded.username,
+                            text = excluded.text,
+                            created_at = excluded.created_at,
+                            link = excluded.link,
+                            image_urls_json = excluded.image_urls_json,
+                            fetched_at = excluded.fetched_at
+                        """,
+                        (
+                            row["uid"],
+                            row["post_id"],
+                            row["bid"],
+                            row["username"],
+                            row["text"],
+                            row["created_at"],
+                            row["link"],
+                            row["image_urls_json"],
+                            row["fetched_at"],
+                        ),
+                    )
+                    stored += 1
+                # Prune to the newest 10 posts per UID.
                 conn.execute(
                     """
-                    INSERT INTO weibo_posts (
-                        uid, post_id, bid, username, text, created_at, link,
-                        image_urls_json, fetched_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    ON CONFLICT(uid, post_id) DO UPDATE SET
-                        bid = excluded.bid,
-                        username = excluded.username,
-                        text = excluded.text,
-                        created_at = excluded.created_at,
-                        link = excluded.link,
-                        image_urls_json = excluded.image_urls_json,
-                        fetched_at = excluded.fetched_at
+                    DELETE FROM weibo_posts
+                    WHERE uid = ?
+                      AND post_id NOT IN (
+                          SELECT post_id FROM weibo_posts
+                          WHERE uid = ?
+                          ORDER BY CAST(post_id AS INTEGER) DESC
+                          LIMIT 10
+                      )
                     """,
-                    (
-                        row["uid"],
-                        row["post_id"],
-                        row["bid"],
-                        row["username"],
-                        row["text"],
-                        row["created_at"],
-                        row["link"],
-                        row["image_urls_json"],
-                        row["fetched_at"],
-                    ),
+                    (uid, uid),
                 )
-                stored += 1
-            # Prune to the newest 10 posts per UID.
-            conn.execute(
-                """
-                DELETE FROM weibo_posts
-                WHERE uid = ?
-                  AND post_id NOT IN (
-                      SELECT post_id FROM weibo_posts
-                      WHERE uid = ?
-                      ORDER BY CAST(post_id AS INTEGER) DESC
-                      LIMIT 10
-                  )
-                """,
-                (uid, uid),
-            )
-            conn.commit()
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
         return stored
 
     def _get_latest_sync(
         self, uid: str, limit: int = 10
     ) -> list[dict[str, Any]]:
-        if self._conn is None:
-            self.init()
-        conn = self._conn
-        assert conn is not None
         with self._lock:
+            conn = self._ensure_conn_locked()
             rows = conn.execute(
                 """
                 SELECT uid, post_id, bid, username, text, created_at, link,
@@ -191,11 +193,8 @@ class WeiboDatabase:
         return result
 
     def _count_sync(self, uid: str) -> int:
-        if self._conn is None:
-            self.init()
-        conn = self._conn
-        assert conn is not None
         with self._lock:
+            conn = self._ensure_conn_locked()
             row = conn.execute(
                 "SELECT COUNT(*) FROM weibo_posts WHERE uid = ?", (str(uid),)
             ).fetchone()

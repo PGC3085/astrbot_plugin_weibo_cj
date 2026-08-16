@@ -317,6 +317,30 @@ def merge_cookie_with_set_cookie(cookie: str, set_cookie_values: list) -> str:
     return "; ".join(f"{name}={value}" for name, value in pairs.items())
 
 
+def _flatten_schema_defaults(schema: Dict[str, Any]) -> Dict[str, Any]:
+    """展开 _conf_schema.json 的默认值，返回 ``组.键`` 与扁平键的默认映射。"""
+    defaults: Dict[str, Any] = {}
+    for key, spec in schema.items():
+        if not isinstance(spec, dict):
+            continue
+        if spec.get("type") == "object" and isinstance(spec.get("items"), dict):
+            for child_key, child_spec in spec["items"].items():
+                if isinstance(child_spec, dict):
+                    defaults[f"{key}.{child_key}"] = child_spec.get("default")
+            if "default" in spec:
+                defaults[key] = spec["default"]
+        else:
+            defaults[key] = spec.get("default")
+    return defaults
+
+
+class _SafeTemplateDict(dict):
+    """模板字典：未知占位符保留原样，避免 str.format 因配置笔误抛 KeyError。"""
+
+    def __missing__(self, key: str) -> str:
+        return "{" + key + "}"
+
+
 @register(
     "astrbot_plugin_weibo_cj",
     "weibo-cj",
@@ -566,6 +590,30 @@ class WeiboMonitor(Star):
             return
         if not isinstance(old_config, dict):
             return
+        schema_defaults: Dict[str, Any] = {}
+        schema_path = os.path.join(
+            os.path.dirname(os.path.abspath(__file__)), "_conf_schema.json"
+        )
+        try:
+            with open(schema_path, "r", encoding="utf-8") as schema_file:
+                schema_defaults = _flatten_schema_defaults(json.load(schema_file))
+        except (OSError, ValueError):
+            schema_defaults = {}
+        old_default_message = (
+            "🔔 {name} 发微博啦！\n\n{weibo}\n\n链接: {link}"
+        )
+
+        def _should_copy(full_key: str, current: Any, default: Any, value: Any) -> bool:
+            """只有当前值仍是默认值/空值时，才用旧插件的显式配置覆盖。"""
+            if full_key in ("message_format",) or full_key.endswith(".message_format"):
+                # 旧默认模板不迁移（新插件默认格式已变更）；用户自定义模板保留。
+                return bool(value) and value != old_default_message and (
+                    current is None or current == "" or current == default
+                )
+            if current is None or current == "" or current == [] or current == {}:
+                return True
+            return default is not None and current == default and value != default
+
         changed = False
         for key, value in old_config.items():
             if key in ("_config_schema_version",):
@@ -573,16 +621,22 @@ class WeiboMonitor(Star):
             current = self.config.get(key)
             if isinstance(value, dict) and isinstance(current, dict):
                 for child_key, child_value in value.items():
-                    if child_key not in current:
+                    child_current = current.get(child_key)
+                    child_default = schema_defaults.get(f"{key}.{child_key}")
+                    if _should_copy(
+                        f"{key}.{child_key}", child_current, child_default, child_value
+                    ):
                         current[child_key] = child_value
                         changed = True
-            elif current is None or current == "" or current == []:
+            elif _should_copy(
+                key, current, schema_defaults.get(key), value
+            ):
                 self.config[key] = value
                 changed = True
         if changed:
             self.config["_config_schema_version"] = 0
             self.plugin_logger.info(
-                "WeiboMonitor: 已从旧插件名迁移配置，将在本次启动重建分组配置"
+                "WeiboMonitor: 已从旧插件名迁移显式配置，将在本次启动重建分组配置"
             )
 
     def _migrate_grouped_config(self):
@@ -733,7 +787,11 @@ class WeiboMonitor(Star):
 
     async def get_runtime_status(self):
         """供 Plugin Page 定时刷新运行状态。"""
-        return json_response(self._get_runtime_status_for_page())
+        try:
+            return json_response(self._get_runtime_status_for_page())
+        except Exception as error:
+            self.plugin_logger.error(f"WeiboMonitor: 获取运行状态失败: {error}")
+            return error_response("获取运行状态失败，请查看插件日志", status_code=500)
 
     def _cookie_settings_payload(self) -> Dict[str, Any]:
         """汇总 Cookie 页面需要的数据；所有值只给掩码，绝不返回明文。"""
@@ -866,7 +924,16 @@ class WeiboMonitor(Star):
                     "message": "Cookie 解析失败：未提取到任何字段",
                 }
             )
-        verification = await self._verify_cookie_string(parsed["cookie"])
+        verification: Dict[str, Any]
+        cooldown_remaining = self._cooldown_remaining(f"{WEIBO_MOBILE_BASE}/api/config")
+        if cooldown_remaining:
+            verification = {
+                "verified": False,
+                "status": "error",
+                "message": f"微博域名处于风控冷却中，约 {cooldown_remaining} 秒后重试",
+            }
+        else:
+            verification = await self._verify_cookie_string(parsed["cookie"])
         if action not in ("parse", "save"):
             action = "save"
 
@@ -925,6 +992,17 @@ class WeiboMonitor(Star):
             )
         if getattr(self, "db", None) is None:
             return json_response({"pushed": False, "message": "微博数据库不可用"})
+
+        cooldown_remaining = self._cooldown_remaining(
+            f"{WEIBO_API_BASE}?type=uid&value={uid}&containerid=107603{uid}"
+        )
+        if cooldown_remaining:
+            return json_response(
+                {
+                    "pushed": False,
+                    "message": f"微博域名处于风控冷却中，约 {cooldown_remaining} 秒后重试",
+                }
+            )
 
         latest = await self.db.get_latest_post(uid)
         if not latest:
@@ -1824,7 +1902,11 @@ class WeiboMonitor(Star):
 
     async def get_push_statistics(self):
         """供 Plugin Page 查询近七日微博推送统计。"""
-        return json_response({"days": self._build_push_statistics()})
+        try:
+            return json_response({"days": self._build_push_statistics()})
+        except Exception as error:
+            self.plugin_logger.error(f"WeiboMonitor: 获取推送统计失败: {error}")
+            return error_response("获取推送统计失败，请查看插件日志", status_code=500)
 
     async def save_subscription_mappings(self):
         """校验页面提交的结构化数据，并序列化为兼容的旧字符串列表。"""
@@ -1903,6 +1985,27 @@ class WeiboMonitor(Star):
                     f"第 {index} 行至少需要一个微博 UID", status_code=400
                 )
             serialized.append(f"{session_id}: {', '.join(normalized_uids)}")
+
+        # 移除已删除博主的游标与启动种子标记，避免重新添加时把间隔期间
+        # 积压的旧微博误判为“新微博”造成刷屏。
+        old_uids = {
+            uid
+            for raw_url in self._parse_urls(self._get_config("weibo_urls", []))
+            if (uid := self._resolve_uid_from_config(raw_url))
+        }
+        new_uids = {
+            uid
+            for raw_url in normalized_monitor_urls
+            if (uid := self._resolve_uid_from_config(raw_url))
+        }
+        for removed_uid in old_uids - new_uids:
+            self._data.pop(f"last_id_{removed_uid}", None)
+            self._startup_seeded_uids.discard(removed_uid)
+            pending = self._data.get("_pending_deliveries", {})
+            if isinstance(pending, dict):
+                for delivery_id, item in list(pending.items()):
+                    if isinstance(item, dict) and str(item.get("uid")) == removed_uid:
+                        pending.pop(delivery_id, None)
 
         self.config["subscription_mappings"] = serialized
         self.config["subscription_delivery_options"] = delivery_options
@@ -2491,6 +2594,12 @@ class WeiboMonitor(Star):
             60, int(self._get_config("rate_limit_cooldown_sec", 600) or 600)
         )
 
+    def _cooldown_remaining(self, url: str) -> int:
+        """返回指定 URL 域名的剩余冷却秒数；无冷却返回 0。"""
+        domain = self._domain_of(url)
+        until = self._rate_limit_until.get(domain, 0.0)
+        return max(0, int(until - time.time()))
+
     async def _wait_for_rate_limit(self, url: str) -> None:
         """域名处于冷却期时阻塞等待，避免 429 后立刻恢复满速。"""
         domain = self._domain_of(url)
@@ -2565,6 +2674,17 @@ class WeiboMonitor(Star):
         if probability and random.randint(1, 100) <= probability:
             await self._anti_ban_rest("随机防封禁休息命中")
 
+    @staticmethod
+    async def _discard_response_body(resp: httpx.Response) -> None:
+        """读取并丢弃非 2xx 响应体，使 httpx 连接可回收复用。"""
+        try:
+            await resp.aread()
+        except Exception:
+            try:
+                await resp.aclose()
+            except Exception:
+                pass
+
     async def _request_get(self, url: str, *, headers: Dict[str, str], params=None):
         """带域名冷却与 429 单次重试的 GET 请求。
 
@@ -2577,12 +2697,14 @@ class WeiboMonitor(Star):
                 resp = await self.client.get(url, headers=headers, params=params)
             self._register_request_count()
             if resp.status_code in (429, 418) and attempt == 0:
+                await self._discard_response_body(resp)
                 self._register_api_error()
                 self._mark_rate_limited(url, resp.status_code)
                 continue
             if resp.status_code >= 400:
                 # 403 通常是防盗链/权限问题而非限流，不触发域名冷却，避免
                 # 图片下载失败时把整个域名冷却 5 分钟。
+                await self._discard_response_body(resp)
                 self._register_api_error()
             return resp
         return resp
@@ -2595,12 +2717,16 @@ class WeiboMonitor(Star):
                 await self.monitor_task
             except asyncio.CancelledError:
                 pass
+            except Exception as e:
+                self.plugin_logger.warning(f"停止监控任务时出现异常: {e}")
         if self.push_consumer_task:
             self.push_consumer_task.cancel()
             try:
                 await self.push_consumer_task
             except asyncio.CancelledError:
                 pass
+            except Exception as e:
+                self.plugin_logger.warning(f"停止推送消费任务时出现异常: {e}")
         if self._migrate_persist_task:
             try:
                 await asyncio.wait_for(
@@ -2691,6 +2817,12 @@ class WeiboMonitor(Star):
             )
             resp = await self._request_get(url, headers=headers)
             if resp.status_code == 200 and len(resp.content) > 0:
+                content_type = resp.headers.get("content-type", "").lower()
+                if content_type and not content_type.startswith("image/"):
+                    self.plugin_logger.warning(
+                        f"图片响应类型异常: {content_type}，URL: {url}"
+                    )
+                    return None
                 save_path = self.temp_images_dir / save_name
                 save_path.write_bytes(resp.content)
                 return str(save_path)
@@ -2732,13 +2864,20 @@ class WeiboMonitor(Star):
             async with self._request_semaphore:
                 async with self.client.stream("GET", url, headers=headers) as resp:
                     self._register_request_count()
-                    if resp.status_code == 429:
+                    if resp.status_code in (429, 418):
                         self._register_api_error()
                         self._mark_rate_limited(url, resp.status_code)
                         return None
                     if resp.status_code != 200:
                         self.plugin_logger.warning(
                             f"下载视频失败，状态码: {resp.status_code}，URL: {url}"
+                        )
+                        return None
+
+                    content_type = resp.headers.get("content-type", "").lower()
+                    if content_type.startswith("text/html"):
+                        self.plugin_logger.warning(
+                            f"视频响应疑似风控页面: {content_type}，URL: {url}"
                         )
                         return None
 
@@ -2774,12 +2913,14 @@ class WeiboMonitor(Star):
             return None
 
     def _format_post_text(self, post: dict, msg_format: str) -> str:
-        """格式化微博文本内容；旧模板仍支持 name/weibo/link，新模板增加 created_at。"""
-        return msg_format.format(
-            name=post.get("username", "未知用户"),
-            weibo=post["text"],
-            link=post["link"],
-            created_at=post.get("created_at", ""),
+        """格式化微博文本内容；未知占位符保留原样，不会中断推送队列。"""
+        return msg_format.format_map(
+            _SafeTemplateDict(
+                name=post.get("username", "未知用户"),
+                weibo=post.get("text", ""),
+                link=post.get("link", ""),
+                created_at=post.get("created_at", ""),
+            )
         )
 
     async def _download_post_images(self, post: dict) -> List[str]:
@@ -3030,28 +3171,28 @@ class WeiboMonitor(Star):
             if not mblog or not isinstance(mblog, dict):
                 return None
 
-                uid = (mblog.get("user") or {}).get("idstr") or str(
-                    (mblog.get("user") or {}).get("id", "")
-                )
-                username = (mblog.get("user") or {}).get("screen_name", "未知用户")
-                text = self.clean_text(mblog.get("text", ""))
-                link = (
-                    f"{WEIBO_WEB_BASE}/{uid}/{bid}"
-                    if uid
-                    else f"{WEIBO_WEB_BASE}/detail/{bid}"
-                )
-                created_at = self._parse_weibo_time(mblog.get("created_at", ""))
-                image_urls = self._extract_image_urls(mblog)
-                video_info = self._extract_video_info(mblog)
+            uid = (mblog.get("user") or {}).get("idstr") or str(
+                (mblog.get("user") or {}).get("id", "")
+            )
+            username = (mblog.get("user") or {}).get("screen_name", "未知用户")
+            text = self.clean_text(mblog.get("text", ""))
+            link = (
+                f"{WEIBO_WEB_BASE}/{uid}/{bid}"
+                if uid
+                else f"{WEIBO_WEB_BASE}/detail/{bid}"
+            )
+            created_at = self._parse_weibo_time(mblog.get("created_at", ""))
+            image_urls = self._extract_image_urls(mblog)
+            video_info = self._extract_video_info(mblog)
 
-                return {
-                    "text": text,
-                    "link": link,
-                    "username": username,
-                    "created_at": created_at,
-                    "image_urls": image_urls,
-                    "video_info": video_info,
-                }
+            return {
+                "text": text,
+                "link": link,
+                "username": username,
+                "created_at": created_at,
+                "image_urls": image_urls,
+                "video_info": video_info,
+            }
         except Exception as e:
             self.plugin_logger.error(f"抓取单条微博出错: {e}，bid: {bid}")
             return None
@@ -3326,11 +3467,10 @@ class WeiboMonitor(Star):
             self.plugin_logger.error(f"WeiboMonitor: 保存配置失败: {e}")
             saved = False
 
-        # 兜底：将 Cookie 写入 _data 持久化文件，防止框架配置保存失败时丢失
+        # 兜底：将 Cookie 写入 _data 持久化文件，防止框架配置保存失败时丢失。
+        # 只有兜底写盘也失败时才保留 saved=False，避免向用户误报“已持久化”。
         self._data["_backup_weibo_cookie"] = cookie
-        self._save_data()
-        if not saved:
-            saved = True
+        saved = saved or self._save_data()
 
         yield event.plain_result("🔄 Cookie 已更新，正在验证有效性...")
         try:
@@ -4434,7 +4574,10 @@ class WeiboMonitor(Star):
                     self._startup_seed_phase and uid not in self._startup_seeded_uids
                 )
                 new_posts = await self.check_weibo(
-                    uid, persist_cursor=False, suppress_push=suppress_push
+                    uid,
+                    persist_cursor=False,
+                    suppress_push=suppress_push,
+                    raise_on_error=True,
                 )
                 self._startup_seeded_uids.add(uid)
                 cursor_update = self._pending_cursor_updates.pop(uid, None)
@@ -4529,7 +4672,24 @@ class WeiboMonitor(Star):
             except asyncio.CancelledError:
                 break
             except Exception as e:
+                # 即使构造消息/发送阶段抛异常，也要推进该投递项的退避，
+                # 避免 attempts 始终为 0 导致每轮立即重新入队形成热循环。
                 self.plugin_logger.error(f"[推送队列] 推送出错: {e}")
+                if isinstance(delivery, dict) and queue_item is not None:
+                    try:
+                        delivery["attempts"] = int(delivery.get("attempts", 0)) + 1
+                        retry_delay = min(
+                            3600, 60 * (2 ** min(delivery["attempts"] - 1, 6))
+                        )
+                        delivery["last_error"] = str(e)[:300]
+                        delivery["next_retry_at"] = (
+                            self._get_utc8_now() + timedelta(seconds=retry_delay)
+                        ).strftime("%Y-%m-%d %H:%M:%S")
+                        self._save_data()
+                    except Exception as save_error:
+                        self.plugin_logger.error(
+                            f"[推送队列] 保存失败重试状态出错: {save_error}"
+                        )
             finally:
                 if queue_item is not None:
                     self._queued_delivery_ids.discard(str(queue_item))
@@ -4626,31 +4786,27 @@ class WeiboMonitor(Star):
         return None
 
     async def _fetch_weibo_cards(self, uid: str) -> List[dict]:
-        """获取指定UID的微博卡片列表"""
+        """获取指定UID的微博卡片列表；请求/解析失败抛出 RuntimeError。"""
         api_url = f"{WEIBO_API_BASE}?type=uid&value={uid}&containerid=107603{uid}"
         try:
             resp = await self._request_get(api_url, headers=self.get_headers(uid))
             if resp.status_code != 200:
-                self.plugin_logger.error(
-                    f"WeiboMonitor: 接口请求失败 (状态码 {resp.status_code}), UID: {uid}"
+                raise RuntimeError(
+                    f"接口请求失败 (状态码 {resp.status_code}), UID: {uid}"
                 )
-                return []
             try:
                 data = resp.json()
             except ValueError as e:
-                self.plugin_logger.error(
-                    f"WeiboMonitor: 解析接口返回的JSON数据失败, UID: {uid}, 错误: {e}"
-                )
-                return []
+                raise RuntimeError(
+                    f"解析接口返回的JSON数据失败, UID: {uid}, 错误: {e}"
+                ) from e
             if data.get("ok") != 1:
-                self.plugin_logger.debug(
-                    f"WeiboMonitor: 接口返回数据状态异常, UID: {uid}"
-                )
-                return []
+                raise RuntimeError(f"接口返回数据状态异常, UID: {uid}")
             return (data.get("data") or {}).get("cards", [])
+        except RuntimeError:
+            raise
         except Exception as e:
-            self.plugin_logger.error(f"WeiboMonitor: 获取UID {uid} 数据时出错: {e}")
-            return []
+            raise RuntimeError(f"获取UID {uid} 数据时出错: {e}") from e
 
     def _extract_valid_mblogs(
         self, cards: List[Dict[str, Any]]
@@ -4729,12 +4885,14 @@ class WeiboMonitor(Star):
         force_fetch: bool = False,
         persist_cursor: bool = True,
         suppress_push: bool = False,
+        raise_on_error: bool = False,
     ) -> List[Dict[str, Any]]:
         """
         检查指定UID的最新微博。
         :param uid: 微博用户ID
         :param force_fetch: 是否强制获取最新一条（不比较last_id）
         :param suppress_push: 是否只入库和推进游标、不返回待推送内容（启动首轮用）
+        :param raise_on_error: 请求失败时是否向上抛出，供自动监控区分“无新微博”与“抓取失败”
         :return: 包含新微博信息的列表
         """
         try:
@@ -4816,6 +4974,8 @@ class WeiboMonitor(Star):
             return new_posts
         except Exception as e:
             self.plugin_logger.error(f"WeiboMonitor: 检查UID {uid} 时出错: {e}")
+            if raise_on_error:
+                raise
             return []
 
     async def _initialize_monitor(
@@ -4877,7 +5037,9 @@ class WeiboMonitor(Star):
     ) -> List[Dict[str, Any]]:
         """收集新的微博帖子，应用屏蔽词过滤、原创/转发过滤"""
         new_posts: List[Dict[str, Any]] = []
-        filter_keywords = self._get_config("filter_keywords", [])
+        filter_keywords = self._normalize_keyword_list(
+            self._get_config("filter_keywords", [])
+        )
         send_original = self._get_config("send_original", True)
         send_forward = self._get_config("send_forward", True)
 
@@ -4912,7 +5074,9 @@ class WeiboMonitor(Star):
                 continue
 
             # 白名单关键词过滤（只有包含白名单关键词才推送）
-            whitelist_keywords = self._get_config("whitelist_keywords", [])
+            whitelist_keywords = self._normalize_keyword_list(
+                self._get_config("whitelist_keywords", [])
+            )
             if self._should_skip_by_whitelist(text, whitelist_keywords, current_id):
                 continue
 
@@ -4946,6 +5110,32 @@ class WeiboMonitor(Star):
                 break
 
         return new_posts
+
+    @staticmethod
+    def _normalize_keyword_list(value: Any) -> List[str]:
+        """把字符串/列表形式的过滤词统一规范化为非空字符串列表。"""
+        if value is None:
+            return []
+        items: List[str] = []
+        if isinstance(value, str):
+            items = [
+                item.strip()
+                for item in re.split(r"[\n,，]", value)
+                if item.strip()
+            ]
+        elif isinstance(value, (list, tuple)):
+            for raw in value:
+                if isinstance(raw, str):
+                    items.extend(
+                        item.strip()
+                        for item in re.split(r"[\n,，]", raw)
+                        if item.strip()
+                    )
+                elif raw is not None:
+                    text = str(raw).strip()
+                    if text:
+                        items.append(text)
+        return items
 
     def _has_filter_keyword(
         self, text: str, filter_keywords: List[str], post_id: int
