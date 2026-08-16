@@ -207,6 +207,18 @@ async function refreshCookieSettings() {
   }
 }
 
+async function refreshMonitoredAccounts() {
+  try {
+    const data = await bridge.apiGet("subscription-mappings");
+    if (Array.isArray(data.monitored_accounts)) monitoredAccounts = data.monitored_accounts;
+    rebuildMonitoredAccounts();
+    renderMonitors();
+    refreshAccountSelectors();
+  } catch (error) {
+    // 最近微博日期刷新失败不影响订阅配置页面的使用。
+  }
+}
+
 async function copyText(text) {
   if (navigator.clipboard && window.isSecureContext) {
     await navigator.clipboard.writeText(text);
@@ -281,6 +293,19 @@ function refreshAccountSelectors() {
   });
 }
 
+async function testPush(uid, button) {
+  if (button) button.disabled = true;
+  setStatus(`正在推送 UID ${uid} 的最近一条微博…`);
+  try {
+    const result = await bridge.apiPost("test-push", { uid });
+    setStatus(`${result.message || "推送测试完成"}${result.preview ? `（${result.preview.created_at || ""}）` : ""}`, result.pushed ? "success" : "warning");
+  } catch (error) {
+    setStatus(`推送测试失败：${error.message}`, "error");
+  } finally {
+    if (button) button.disabled = false;
+  }
+}
+
 function renderMonitors() {
   const list = document.querySelector("#monitor-list");
   const empty = document.querySelector("#monitor-empty");
@@ -298,10 +323,21 @@ function renderMonitors() {
     const name = document.createElement("strong");
     name.textContent = account?.screen_name || account?.label || url;
     const meta = document.createElement("small");
-    meta.textContent = account ? `UID ${account.uid}` : url;
+    const latestAt = account?.latest_post_at || "";
+    meta.textContent = account
+      ? (latestAt ? `最近微博 ${latestAt} · UID ${account.uid}` : `UID ${account.uid}`)
+      : url;
     details.append(name, meta);
+    const actions = document.createElement("span");
+    actions.className = "monitor-actions";
+    const testButton = document.createElement("button");
+    testButton.type = "button";
+    testButton.className = "test-push";
+    testButton.textContent = "推送测试";
+    testButton.addEventListener("click", () => testPush(account?.uid || "", testButton));
     const remove = document.createElement("button");
     remove.type = "button";
+    remove.className = "remove-chip";
     remove.textContent = "×";
     remove.setAttribute("aria-label", `移除 ${url}`);
     remove.addEventListener("click", () => {
@@ -310,7 +346,8 @@ function renderMonitors() {
       renderMonitors();
       refreshAccountSelectors();
     });
-    item.append(details, remove);
+    actions.append(testButton, remove);
+    item.append(details, actions);
     list.append(item);
   });
   empty.hidden = monitorUrls.length > 0;
@@ -487,6 +524,7 @@ saveButton.addEventListener("click", async () => {
       setStatus(`已保存 ${result.rows.length} 个会话配置。`, "success");
     }
     monitorUrls = result.monitor_urls || monitorUrls;
+    if (Array.isArray(result.monitored_accounts)) monitoredAccounts = result.monitored_accounts;
     rebuildMonitoredAccounts();
     renderMonitors();
     refreshAccountSelectors();
@@ -517,3 +555,4 @@ exportButton.addEventListener("click", async () => {
 load();
 setInterval(refreshRuntimeStatus, 30000);
 setInterval(refreshCookieSettings, 60000);
+setInterval(refreshMonitoredAccounts, 60000);

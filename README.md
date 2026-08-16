@@ -11,12 +11,14 @@
 
 ## 1. 功能特性
 
-- **更新监控**：定时拉取博主最新微博，只推送 `last_id` 之后的新内容，自动过滤置顶。
+- **更新监控**：每次查询博主最新 10 条微博并写入 SQLite；只把 `last_id` 之后的新内容推送给订阅会话，自动过滤置顶。
+- **启动防刷屏**：插件启动/重启后的首轮只同步游标和数据库、不推送，避免长时间停机或首次启动时历史微博刷屏。
 - **多账号 / 多订阅**：支持 UID、主页链接、`/n/用户名` 三种输入；一个会话可收全部博主或只收指定博主。
+- **订阅页面增强**：每个监控博主词条显示最近一条微博的发布时间，并提供「推送测试」按钮，把最近一条已入库微博推给该博主的订阅会话。
 - **Cookie WebUI 管理**：在插件详情页粘贴 Cookie，自动解析 `SUB`/`SUBP`/`ALF` 等字段（只显示掩码）、在线验证，验证通过后一键保存。
 - **浏览器伪装**：随机轮换移动/桌面 UA 与 `Accept-Language`，补齐 `Sec-Fetch-*` 等浏览器元数据头。
 - **防封禁退避**：Cookie 预热刷新设备指纹、429/418 域名级冷却、动态请求延迟、连续错误/随机概率强制休息。
-- **图文视频推送**：自动下载原图与视频（720p/HD/LD 自动选择），文字与媒体分别发送。
+- **图文视频推送**：自动下载原图与视频（720p/HD/LD 自动选择），文字与媒体分别发送；推送消息参考 B 站监控插件格式，附带发布时间与链接。
 - **热搜监控**：定时推送热搜 Top N，可过滤广告位、配置间隔与消息模板。
 - **过滤规则**：屏蔽词（黑名单）优先，再按白名单关键词过滤，可分别控制原创/转发推送。
 - **可靠投递**：新微博先持久化到 outbox 再推送；失败正文指数退避重试，重启不丢待办。
@@ -38,6 +40,7 @@
 ```text
 data/plugins/astrbot_plugin_weibo_cj/
 ├── main.py
+├── db.py
 ├── metadata.yaml
 ├── _conf_schema.json
 ├── requirements.txt
@@ -154,7 +157,7 @@ AstrBot WebUI → 插件设置 → `astrbot_plugin_weibo_cj`。
 
 ### 5.4 内容、媒体与投递
 
-- 内容：消息模板（`{name}` `{weibo}` `{link}`）、原创/转发开关。
+- 内容：消息模板（`{name}` `{created_at}` `{weibo}` `{link}`）、原创/转发开关。
 - 媒体：图片下载、单条图片上限、视频下载、视频大小上限、临时文件保留时长。
 - 投递：普通消息发送超时（默认 60 秒）。
 - 过滤：屏蔽词 → 白名单，顺序为黑名单优先。
@@ -168,6 +171,7 @@ AstrBot WebUI → 插件设置 → `astrbot_plugin_weibo_cj`。
 - 配置：`AstrBot/data/config/astrbot_plugin_weibo_cj_config.json`
 - 数据：`AstrBot/data/plugin_data/astrbot_plugin_weibo_cj/`
   - `monitor_data.json`：`last_id_<uid>` 游标、待投递 outbox、Cookie 健康状态、风控冷却、订阅备份。
+  - `weibo_posts.db`：SQLite 数据库，每个博主保留最近 10 条微博（正文、时间、链接、图片列表）。
   - `logs/YYYYMMDD.log`：每日推送/热搜记录。
   - `plugin.log`：滚动运行日志。
   - `temp_images/`：图片/视频临时目录。
@@ -180,13 +184,16 @@ AstrBot WebUI → 插件设置 → `astrbot_plugin_weibo_cj`。
 
 ### 消息模板
 
+默认格式参考 B 站监控插件，包含博主、发布时间、正文与链接：
+
 ```text
-🔔 {name} 发微博啦！
-
+【微博更新】{name}
+时间：{created_at}
 {weibo}
-
-链接: {link}
+链接：{link}
 ```
+
+支持变量：`{name}`、`{created_at}`、`{weibo}`、`{link}`。
 
 ### 过滤顺序
 
@@ -222,8 +229,8 @@ AstrBot WebUI → 插件设置 → `astrbot_plugin_weibo_cj`。
 ## 9. 开发与本地验证
 
 ```bash
-python -m py_compile main.py
-ruff check main.py
+python -m py_compile main.py db.py
+ruff check main.py db.py
 node --check pages/subscription-mappings/app.js
 python -c "import json; json.load(open('_conf_schema.json', encoding='utf-8'))"
 ```

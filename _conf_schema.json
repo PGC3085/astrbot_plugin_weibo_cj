@@ -33,7 +33,7 @@
     "description": "微博推送内容",
     "hint": "设置需要推送的微博类型和消息格式。",
     "items": {
-      "message_format": {"type": "string", "default": "🔔 {name} 发微博啦！\n\n{weibo}\n\n链接: {link}", "description": "推送消息格式", "hint": "支持 {name}、{weibo}、{link}。"},
+      "message_format": {"type": "string", "default": "【微博更新】{name}\n时间：{created_at}\n{weibo}\n链接：{link}", "description": "推送消息格式", "hint": "支持 {name}、{created_at}、{weibo}、{link}；格式参考 B 站监控插件。"},
       "send_original": {"type": "bool", "default": true, "description": "推送原创微博"},
       "send_forward": {"type": "bool", "default": true, "description": "推送转发微博"}
     }
@@ -116,7 +116,7 @@
   "check_interval_jitter": {"type": "int", "default": 2, "invisible": true},
   "request_interval": {"type": "int", "default": 5, "invisible": true},
   "request_interval_jitter": {"type": "int", "default": 1, "invisible": true},
-  "message_format": {"type": "string", "default": "🔔 {name} 发微博啦！\n\n{weibo}\n\n链接: {link}", "invisible": true},
+  "message_format": {"type": "string", "default": "【微博更新】{name}\n时间：{created_at}\n{weibo}\n链接：{link}", "invisible": true},
   "enable_image_download": {"type": "bool", "default": true, "invisible": true},
   "max_images_per_post": {"type": "int", "default": 0, "invisible": true},
   "enable_video_download": {"type": "bool", "default": true, "invisible": true},

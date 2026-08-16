@@ -20,6 +20,11 @@ from astrbot.api.web import error_response, json_response, request
 from bs4 import BeautifulSoup
 import astrbot.api.message_components as Comp
 
+try:
+    from .db import WeiboDatabase
+except ImportError:  # 兼容直接作为单文件加载的安装方式
+    from db import WeiboDatabase
+
 # 常量定义
 DEFAULT_CHECK_INTERVAL = 10  # 默认检查间隔（分钟）
 DEFAULT_REQUEST_INTERVAL = 5  # 默认请求间隔（秒）
@@ -27,7 +32,7 @@ DEFAULT_TIMEOUT = 20  # 默认HTTP请求超时（秒）
 MAX_CONCURRENT_REQUESTS = 5  # 最大并发请求数
 MAX_PUSH_QUEUE_SIZE = 100  # 推送队列最大积压条目数
 DEFAULT_MESSAGE_SEND_TIMEOUT = 60  # 普通主动消息发送超时（秒）
-DEFAULT_MESSAGE_TEMPLATE = "🔔 {name} 发微博啦！\n\n{weibo}\n\n链接: {link}"
+DEFAULT_MESSAGE_TEMPLATE = "【微博更新】{name}\n时间：{created_at}\n{weibo}\n链接：{link}"
 WEIBO_API_BASE = "https://m.weibo.cn/api/container/getIndex"
 WEIBO_MOBILE_BASE = "https://m.weibo.cn"
 WEIBO_WEB_BASE = "https://weibo.com"
@@ -342,6 +347,15 @@ class WeiboMonitor(Star):
         if not self.temp_images_dir.exists():
             self.temp_images_dir.mkdir(parents=True, exist_ok=True)
 
+        # 最近 10 条微博的本地数据库（页面展示与推送测试复用，不增加微博请求）。
+        self.db = WeiboDatabase(self.data_dir / "weibo_posts.db")
+        try:
+            self.db.init()
+        except Exception as db_error:
+            self.plugin_logger = logging.getLogger("astrbot_plugin_weibo_cj")
+            self.plugin_logger.error(f"WeiboMonitor: 初始化微博数据库失败: {db_error}")
+            self.db = None
+
         # 初始化日志
         self.plugin_logger = logging.getLogger("astrbot_plugin_weibo_cj")
         self.plugin_logger.setLevel(logging.DEBUG)
@@ -366,6 +380,10 @@ class WeiboMonitor(Star):
         )
         self.running = True
         self.session_initialized_uids: set[str] = set()
+        # 插件启动/重启后的首轮抓取只入库和推进游标，不推送：
+        # 防止长时间停机后一次性刷屏，也避免首次启动推送历史内容。
+        self._startup_seed_phase = True
+        self._startup_seeded_uids: set[str] = set()
         self.last_summary_date: str = ""
         self._request_semaphore = asyncio.Semaphore(MAX_CONCURRENT_REQUESTS)
         self._consecutive_errors = 0
@@ -685,6 +703,12 @@ class WeiboMonitor(Star):
             ["POST"],
             "解析、验证并保存微博 Cookie",
         )
+        self.context.register_web_api(
+            f"/{PLUGIN_NAME}/test-push",
+            self.test_push_latest_post,
+            ["POST"],
+            "向订阅目标推送指定博主最近一条已入库微博",
+        )
 
     def _build_export_command(self) -> str:
         """生成与 /weibo_export 相同格式的导入命令。"""
@@ -888,6 +912,60 @@ class WeiboMonitor(Star):
                 "verification": verification,
                 "message": "Cookie 已保存并通过验证，无需重启插件即可生效",
                 "runtime_status": self._get_runtime_status_for_page(),
+            }
+        )
+
+    async def test_push_latest_post(self):
+        """页面「推送测试」：把博主最近一条已入库微博推给其订阅会话。"""
+        payload = await request.json(default={})
+        uid = str(payload.get("uid", "")).strip() if isinstance(payload, dict) else ""
+        if not uid or not uid.isdigit():
+            return json_response(
+                {"pushed": False, "message": "请提供有效的微博 UID"}
+            )
+        if getattr(self, "db", None) is None:
+            return json_response({"pushed": False, "message": "微博数据库不可用"})
+
+        latest = await self.db.get_latest_post(uid)
+        if not latest:
+            # 数据库为空时现场抓取一次（只入库，不改变自动监控游标）。
+            await self.check_weibo(uid, force_fetch=True, persist_cursor=False)
+            latest = await self.db.get_latest_post(uid)
+        if not latest:
+            return json_response(
+                {
+                    "pushed": False,
+                    "message": f"UID {uid} 没有可推送的微博，请先完成一轮抓取",
+                }
+            )
+
+        targets = self._get_targets_for_uid(uid)
+        if not targets:
+            return json_response(
+                {
+                    "pushed": False,
+                    "message": f"UID {uid} 没有匹配的订阅会话，请先在订阅分组中配置",
+                }
+            )
+
+        result = await self._send_post_to_targets(
+            latest, self.message_format, targets, skip_log=True
+        )
+        successful = len(result.get("successful_text_targets", []))
+        attempted = len(result.get("attempted_targets", []))
+        return json_response(
+            {
+                "pushed": successful > 0,
+                "message": f"推送测试完成：正文成功 {successful}/{attempted} 个会话",
+                "successful_count": successful,
+                "attempted_count": attempted,
+                "preview": {
+                    "username": latest.get("username", ""),
+                    "created_at": latest.get("created_at", ""),
+                    "text": str(latest.get("text", ""))[:80],
+                    "link": latest.get("link", ""),
+                    "image_count": len(latest.get("image_urls", [])),
+                },
             }
         )
 
@@ -1145,8 +1223,8 @@ class WeiboMonitor(Star):
                 f"WeiboMonitor: UID {profile_uid} 的博主资料缓存保存失败"
             )
 
-    def _get_monitored_account_options(self) -> List[Dict[str, Any]]:
-        """返回带资料缓存的监控 UID，供页面展示头像和昵称。"""
+    async def _get_monitored_account_options(self) -> List[Dict[str, Any]]:
+        """返回带资料缓存和最近微博日期的监控 UID，供页面展示。"""
         options = []
         seen_uids = set()
         profiles = self._get_account_profiles()
@@ -1156,6 +1234,14 @@ class WeiboMonitor(Star):
                 seen_uids.add(uid)
                 profile = profiles.get(uid, {})
                 screen_name = str(profile.get("screen_name") or "").strip()
+                latest = None
+                if getattr(self, "db", None) is not None:
+                    try:
+                        latest = await self.db.get_latest_post(uid)
+                    except Exception as e:
+                        self.plugin_logger.debug(
+                            f"WeiboMonitor: 读取 UID {uid} 最近微博失败: {e}"
+                        )
                 options.append(
                     {
                         "uid": uid,
@@ -1167,6 +1253,11 @@ class WeiboMonitor(Star):
                             profile.get("avatar_data_url")
                         ),
                         "updated_at": str(profile.get("updated_at") or ""),
+                        "latest_post_at": str(
+                            (latest or {}).get("created_at", "")
+                        ),
+                        "latest_post_text": str((latest or {}).get("text", ""))[:80],
+                        "latest_post_link": str((latest or {}).get("link", "")),
                     }
                 )
         return options
@@ -1296,7 +1387,7 @@ class WeiboMonitor(Star):
             {
                 "rows": [item for item in parsed if item["valid"]],
                 "invalid_rows": [item for item in parsed if not item["valid"]],
-                "monitored_accounts": self._get_monitored_account_options(),
+                "monitored_accounts": await self._get_monitored_account_options(),
                 "monitor_urls": self._parse_urls(self._get_config("weibo_urls", [])),
                 "runtime_status": self._get_runtime_status_for_page(),
             }
@@ -1831,6 +1922,7 @@ class WeiboMonitor(Star):
                 "saved": True,
                 "rows": serialized,
                 "monitor_urls": normalized_monitor_urls,
+                "monitored_accounts": await self._get_monitored_account_options(),
                 "runtime_status": self._get_runtime_status_for_page(),
             }
         )
@@ -2530,6 +2622,8 @@ class WeiboMonitor(Star):
             self.plugin_logger.warning(
                 f"插件停止时推送队列仍有 {pending_pushes} 条待处理消息，将不再发送"
             )
+        if getattr(self, "db", None) is not None:
+            self.db.close()
         await self.client.aclose()
         self.plugin_logger.info("WeiboMonitor 插件已停止")
 
@@ -2680,11 +2774,12 @@ class WeiboMonitor(Star):
             return None
 
     def _format_post_text(self, post: dict, msg_format: str) -> str:
-        """格式化微博文本内容"""
+        """格式化微博文本内容；旧模板仍支持 name/weibo/link，新模板增加 created_at。"""
         return msg_format.format(
             name=post.get("username", "未知用户"),
             weibo=post["text"],
             link=post["link"],
+            created_at=post.get("created_at", ""),
         )
 
     async def _download_post_images(self, post: dict) -> List[str]:
@@ -4331,7 +4426,15 @@ class WeiboMonitor(Star):
                     continue
 
                 self._pending_cursor_updates.pop(uid, None)
-                new_posts = await self.check_weibo(uid, persist_cursor=False)
+                # 启动/重启后每个 UID 的首轮抓取只静默同步游标与数据库，
+                # 防止长时间停机或首次启动时把历史微博一次性刷屏。
+                suppress_push = (
+                    self._startup_seed_phase and uid not in self._startup_seeded_uids
+                )
+                new_posts = await self.check_weibo(
+                    uid, persist_cursor=False, suppress_push=suppress_push
+                )
+                self._startup_seeded_uids.add(uid)
                 cursor_update = self._pending_cursor_updates.pop(uid, None)
                 uid_targets = self._get_targets_for_uid(uid)
                 delivery_ids = self._persist_discovered_posts(
@@ -4350,6 +4453,9 @@ class WeiboMonitor(Star):
             except Exception as e:
                 self._register_api_error()
                 self.plugin_logger.error(f"WeiboMonitor: 检查URL {url} 时出错: {e}")
+
+        # 本轮自动检查结束：后续轮次恢复正常增量推送。
+        self._startup_seed_phase = False
 
     async def _push_consumer(self):
         """后台推送消费者：持续从队列取出待推送微博，逐条发送。
@@ -4572,16 +4678,58 @@ class WeiboMonitor(Star):
 
         return valid_mblogs, username
 
+    async def _store_latest_mblogs(self, uid: str, valid_mblogs: List[dict]) -> None:
+        """把本次抓取到的最近微博写入 SQLite（每个 UID 只保留最新 10 条）。"""
+        if getattr(self, "db", None) is None or not valid_mblogs:
+            return
+        rows = []
+        for mblog in valid_mblogs:
+            current_id = mblog.get("id")
+            if not current_id:
+                continue
+            user = mblog.get("user") or {}
+            username = str(user.get("screen_name") or "").strip()
+            text = self.clean_text(mblog.get("text", ""))
+            bid = str(mblog.get("bid") or "").strip()
+            created_at = self._parse_weibo_time(mblog.get("created_at", ""))
+            link = (
+                f"{WEIBO_WEB_BASE}/{uid}/{bid}" if bid else f"{WEIBO_WEB_BASE}/u/{uid}"
+            )
+            rows.append(
+                {
+                    "uid": uid,
+                    "post_id": str(current_id),
+                    "bid": bid,
+                    "username": username,
+                    "text": text,
+                    "created_at": created_at,
+                    "link": link,
+                    "image_urls": self._extract_image_urls(mblog),
+                }
+            )
+        if rows:
+            try:
+                await self.db.upsert_posts(uid, rows)
+                self.plugin_logger.debug(
+                    f"WeiboMonitor: UID {uid} 已将 {len(rows)} 条微博写入数据库"
+                )
+            except Exception as e:
+                self.plugin_logger.warning(
+                    f"WeiboMonitor: UID {uid} 微博入库失败（不影响推送）: {e}"
+                )
+
     async def check_weibo(
         self,
         uid: str,
         force_fetch: bool = False,
         persist_cursor: bool = True,
+        suppress_push: bool = False,
     ) -> List[Dict[str, Any]]:
         """
         检查指定UID的最新微博。
         :param uid: 微博用户ID
         :param force_fetch: 是否强制获取最新一条（不比较last_id）
+        :param suppress_push: 是否只入库和推进游标、不返回待推送内容（启动首轮用）
         :return: 包含新微博信息的列表
         """
         try:
@@ -4603,6 +4751,9 @@ class WeiboMonitor(Star):
             if not valid_mblogs:
                 self.plugin_logger.debug(f"UID {uid} ({username}) 未发现有效的微博博文")
                 return []
+
+            # 每次查询都会把最近 10 条微博写入数据库，供页面展示与推送测试。
+            await self._store_latest_mblogs(uid, valid_mblogs)
 
             self.plugin_logger.debug(
                 f"UID {uid} ({username}) 获取到 {len(valid_mblogs)} 条有效博文"
@@ -4636,6 +4787,16 @@ class WeiboMonitor(Star):
                             last_id_key,
                             str(int(latest_id_val)),
                         )
+
+            # 插件启动/重启后的首轮：只推进游标和入库，不把停机期间的旧微博
+            # 当成新微博推送，避免刷屏；后续轮次再正常对比和推送。
+            if suppress_push:
+                if new_posts:
+                    self.plugin_logger.info(
+                        f"UID {uid} ({username}) 启动首轮静默同步，"
+                        f"跳过 {len(new_posts)} 条待推送微博"
+                    )
+                return []
 
             if new_posts:
                 self.plugin_logger.info(
