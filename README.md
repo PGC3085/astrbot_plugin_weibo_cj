@@ -3,7 +3,7 @@
 微博更新推送插件（AstrBot）。定时监控微博用户的动态更新，并把新微博（文字、原图、视频）推送到指定会话；同时支持热搜榜、每日总结、按会话的订阅分组，以及基于浏览器伪装的防封禁策略。
 
 - **插件 ID**：`astrbot_plugin_weibo_cj`
-- **版本**：`v1.0.0`
+- **版本**：`v1.0.1`
 - **运行依赖**：`httpx`、`beautifulsoup4`
 - **上游来源**：本项目在 `astrbot_plugin_weibo_monitor` 的基础上重命名、重新初始化版本，并加入防封禁与 WebUI Cookie 管理能力。反封禁策略参考本地 `dataabc/weibo-crawler`。
 

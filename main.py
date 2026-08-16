@@ -345,7 +345,7 @@ class _SafeTemplateDict(dict):
     "astrbot_plugin_weibo_cj",
     "weibo-cj",
     "监控微博用户更新并推送到指定会话，支持 Cookie WebUI 管理、订阅分组、热搜与每日总结。",
-    "v1.0.0",
+    "v1.0.1",
 )
 class WeiboMonitor(Star):
     def __init__(self, context: Context, config: dict = None):
