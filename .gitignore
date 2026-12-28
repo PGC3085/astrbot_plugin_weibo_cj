@@ -174,4 +174,5 @@ Thumbs.db
 *.tmp
 *.bak
 CODE_REVIEW_REPORT.md
-/tests
+/tests/*
+!/tests/test_cookie.py

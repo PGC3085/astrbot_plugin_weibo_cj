@@ -100,7 +100,7 @@
     "hint": "参照 dataabc/weibo-crawler 的反封禁实践：随机浏览器头、Cookie 预热、域名限流冷却、动态延迟与强制休息。",
     "items": {
       "enable_browser_masquerade": {"type": "bool", "default": true, "description": "启用浏览器伪装", "hint": "随机轮换移动/桌面 User-Agent、Accept-Language 与 Fetch 元数据头。"},
-      "enable_cookie_warmup": {"type": "bool", "default": true, "description": "启用 Cookie 预热", "hint": "每轮抓取前访问一次 m.weibo.cn 首页，把服务器下发的 _T_WM/XSRF-TOKEN 等新指纹合并回 Cookie。"},
+      "enable_cookie_warmup": {"type": "bool", "default": true, "description": "启用 Cookie 预热", "hint": "动态监控和手动验证时使用 SUB 预热，验证通过后保存新指纹。登录失效仍需手动更新 Cookie。"},
       "enable_dynamic_request_delay": {"type": "bool", "default": true, "description": "启用动态请求延迟", "hint": "单次会话请求数超过 20/50 次时，账号间延迟额外增加 5/10 秒。"},
       "rate_limit_cooldown_sec": {"type": "int", "default": 600, "description": "429/418 域名冷却时间（秒）"},
       "consecutive_errors_before_rest": {"type": "int", "default": 8, "description": "连续 API 错误后强制休息阈值"},

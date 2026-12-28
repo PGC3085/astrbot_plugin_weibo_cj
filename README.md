@@ -3,7 +3,7 @@
 微博更新推送插件（AstrBot）。定时监控微博用户的动态更新，并把新微博（文字、原图、视频）推送到指定会话；同时支持热搜榜、每日总结、按会话的订阅分组，以及基于浏览器伪装的防封禁策略。
 
 - **插件 ID**：`astrbot_plugin_weibo_cj`
-- **版本**：`v1.0.1`
+- **版本**：`v1.0.2`
 - **运行依赖**：`httpx`、`beautifulsoup4`
 - **上游来源**：本项目在 `astrbot_plugin_weibo_monitor` 的基础上重命名、重新初始化版本，并加入防封禁与 WebUI Cookie 管理能力。反封禁策略参考本地 `dataabc/weibo-crawler`。
 
@@ -72,11 +72,19 @@ pip install httpx beautifulsoup4
 3. 点击 **解析并验证**，页面显示字段解析结果、ALF 有效期与登录验证结果；
 4. 点击 **验证通过后保存**，无需重启即可生效。
 
-也可以在目标会话执行：
+AstrBot 管理员也可通过私聊执行以下命令。请勿将 Cookie 或配置导出串发到群聊。
 
 ```text
 /weibo_cookie <完整 Cookie>
 ```
+
+#### Cookie 刷新与恢复
+
+开启 `enable_cookie_warmup` 后，每轮动态监控和 `/weibo_verify` 会先用 `SUB` 访问移动端首页。插件只合并白名单中的设备指纹和短期令牌，保留原有 `SUB`、`SUBP`。预热失败时沿用原 Cookie。新指纹被明确判为未登录时，会再次验证原 Cookie。网络异常时保留原配置，等待下次检查。
+
+WebUI 和 `/weibo_cookie` 验证通过后才替换凭据。主配置保存成功后，插件将 Cookie、指纹和最近验证状态写入 `monitor_data.json`。启动时优先使用主配置，主配置为空时可恢复匹配的备份，兼容没有指纹的旧版备份。主配置和备份均含明文凭据，导出串仅作 Base64 编码，请限制访问。
+
+刷新不能重新登录。若原 Cookie 也被判定为未登录，请在浏览器重新登录并更新凭据。
 
 ### 第 2 步：获取会话 ID
 
@@ -111,15 +119,15 @@ pip install httpx beautifulsoup4
 | --- | --- |
 | `/weibo_umo` | 获取当前会话 ID |
 | `/weibo_verify` | 验证当前 Cookie 并显示登录用户 |
-| `/weibo_cookie <cookie>` | 通过命令更换 Cookie，自动解析、验证并尝试重载 |
+| `/weibo_cookie <cookie>` | 仅管理员，验证通过后更换 Cookie，立即生效 |
 | `/weibo_check` | 立即检查第一个监控账号并推送最新一条 |
 | `/weibo_check_all` | 立即检查全部账号 |
 | `/weibo_status` | 查看监控状态、Cookie、风控冷却与配置缺口 |
 | `/weibo_hot` | 手动查询热搜榜 |
 | `/weibo_summary` | 手动触发昨日总结 |
 | `/weibo_get <链接>` | 抓取并推送单条微博（weibo.com / m.weibo.cn） |
-| `/weibo_export` | 导出全部配置为 Base64 字符串 |
-| `/weibo_import <串>` | 从导出串恢复配置 |
+| `/weibo_export` | 仅管理员，导出全部配置为 Base64 字符串 |
+| `/weibo_import <串>` | 仅管理员，从导出串恢复配置 |
 
 ---
 

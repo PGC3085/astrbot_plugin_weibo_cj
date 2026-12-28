@@ -1,4 +1,5 @@
 import asyncio
+from http.cookiejar import CookieJar
 import re
 import time
 import httpx
@@ -258,7 +259,7 @@ def parse_weibo_cookie(raw_cookie: Any) -> Dict[str, Any]:
             expired = int(pairs["ALF"]) <= int(time.time())
             if expired:
                 warnings.append("Cookie 已过期（ALF 早于当前时间）")
-        except (ValueError, OSError):
+        except (ValueError, OSError, OverflowError):
             warnings.append("ALF 字段无法解析为有效时间戳")
     else:
         warnings.append("缺少 ALF，无法判断过期时间")
@@ -334,6 +335,13 @@ def _flatten_schema_defaults(schema: Dict[str, Any]) -> Dict[str, Any]:
     return defaults
 
 
+class _StatelessCookieJar(CookieJar):
+    """共享连接池不缓存候选凭据，所有登录请求显式传入 Cookie。"""
+
+    def extract_cookies(self, response, request):
+        return
+
+
 class _SafeTemplateDict(dict):
     """模板字典：未知占位符保留原样，避免 str.format 因配置笔误抛 KeyError。"""
 
@@ -345,7 +353,7 @@ class _SafeTemplateDict(dict):
     "astrbot_plugin_weibo_cj",
     "weibo-cj",
     "监控微博用户更新并推送到指定会话，支持 Cookie WebUI 管理、订阅分组、热搜与每日总结。",
-    "v1.0.1",
+    "v1.0.2",
 )
 class WeiboMonitor(Star):
     def __init__(self, context: Context, config: dict = None):
@@ -396,7 +404,9 @@ class WeiboMonitor(Star):
             keepalive_expiry=30.0,
         )
         transport = httpx.AsyncHTTPTransport(retries=2)
+        self._cookie_lock = asyncio.Lock()
         self.client = httpx.AsyncClient(
+            cookies=_StatelessCookieJar(),
             timeout=DEFAULT_TIMEOUT,
             transport=transport,
             follow_redirects=True,
@@ -460,38 +470,7 @@ class WeiboMonitor(Star):
         # 迁移旧版配置：将 target_conversation_id 合并到 subscription_mappings（同步，确保在 run_monitor 前完成）
         self._migrate_config_v2()
 
-        # 检查Cookie是否配置，若框架配置为空则尝试从 _data 兜底恢复
-        if not self._get_config("weibo_cookie", ""):
-            backup_cookie = self._data.get("_backup_weibo_cookie", "")
-            if backup_cookie:
-                self._set_config("weibo_cookie", backup_cookie)
-                self.plugin_logger.info("WeiboMonitor: 从持久化数据中恢复了微博 Cookie")
-            else:
-                self.plugin_logger.warning(
-                    "WeiboMonitor: 未配置微博 Cookie，微博动态自动监控将暂停；免 Cookie 热搜等独立功能不受此提示影响。"
-                )
-
-        # Cookie 内容变化后必须重新验证，不能沿用旧 Cookie 的健康状态。
-        configured_cookie = self._get_cookie_value()
-        cookie_fingerprint = self._cookie_fingerprint(configured_cookie)
-        stored_fingerprint = self._data.get("_cookie_fingerprint", "")
-        if not configured_cookie:
-            self.cookie_health_status = "unconfigured"
-            self.cookie_health_checked_at = ""
-        elif stored_fingerprint != cookie_fingerprint:
-            self.cookie_health_status = "unknown"
-            self.cookie_health_checked_at = ""
-            self._data["_cookie_fingerprint"] = cookie_fingerprint
-            self._data["_cookie_health_status"] = "unknown"
-            self._data["_cookie_health_checked_at"] = ""
-            self._save_data()
-        else:
-            self.cookie_health_status = self._data.get(
-                "_cookie_health_status", "unknown"
-            )
-            self.cookie_health_checked_at = self._data.get(
-                "_cookie_health_checked_at", ""
-            )
+        self._restore_cookie_state()
         self.next_push_time = ""
 
         self.last_summary_date = self._data.get("last_summary_date", "")
@@ -668,23 +647,23 @@ class WeiboMonitor(Star):
             if callable(save_async):
                 result = save_async()
                 if inspect.isawaitable(result):
-                    await result
-                return True
+                    result = await result
+                return result is not False
 
             save_sync = getattr(self.config, "save_config", None)
             if callable(save_sync):
                 result = save_sync()
                 if inspect.isawaitable(result):
-                    await result
-                return True
+                    result = await result
+                return result is not False
 
             if hasattr(self.context, "config_manager") and hasattr(
                 self.context.config_manager, "save_config"
             ):
                 result = self.context.config_manager.save_config()
                 if inspect.isawaitable(result):
-                    await result
-                return True
+                    result = await result
+                return result is not False
         except Exception as e:
             self.plugin_logger.warning(f"{reason}保存失败: {e}")
             return False
@@ -852,6 +831,8 @@ class WeiboMonitor(Star):
             resp = await self._request_get(
                 f"{WEIBO_MOBILE_BASE}/api/config", headers=headers
             )
+            if resp.history or resp.url != httpx.URL(f"{WEIBO_MOBILE_BASE}/api/config"):
+                return {"verified": False, "status": "error", "message": "验证接口发生重定向"}
             if resp.status_code != 200:
                 return {
                     "verified": False,
@@ -885,7 +866,7 @@ class WeiboMonitor(Star):
             return {
                 "verified": False,
                 "status": "error",
-                "message": f"验证请求失败: {error}",
+                "message": f"验证请求失败: {type(error).__name__}",
             }
 
     async def save_cookie_settings(self):
@@ -911,7 +892,9 @@ class WeiboMonitor(Star):
                 }
             )
         parsed = parse_weibo_cookie(raw_cookie)
-        if not parsed.get("cookie"):
+        candidate = parsed.pop("cookie", "")
+        expected = self._get_cookie_value()
+        if not candidate:
             return json_response(
                 {
                     "saved": False,
@@ -933,9 +916,9 @@ class WeiboMonitor(Star):
                 "message": f"微博域名处于风控冷却中，约 {cooldown_remaining} 秒后重试",
             }
         else:
-            verification = await self._verify_cookie_string(parsed["cookie"])
+            verification = await self._verify_cookie_string(candidate)
         if action not in ("parse", "save"):
-            action = "save"
+            return error_response("未知的 Cookie 操作", status_code=400)
 
         if action == "parse":
             return json_response(
@@ -958,16 +941,9 @@ class WeiboMonitor(Star):
                 }
             )
 
-        self._set_config("weibo_cookie", parsed["cookie"])
-        self.cookie_invalid_notified = False
-        self._data["_backup_weibo_cookie"] = parsed["cookie"]
-        self._data["_cookie_fingerprint"] = self._cookie_fingerprint(parsed["cookie"])
-        self._set_cookie_health_status("valid")
-        self._save_data()
-        saved = await self._save_plugin_config_async("Cookie 更新")
-        if not saved:
+        if not await self._commit_cookie(candidate, expected):
             return error_response(
-                "Cookie 已验证但未能持久化保存，请重试或使用 /weibo_cookie 命令", status_code=500
+                "配置已变化或保存失败，请刷新后重试", status_code=409
             )
         self.plugin_logger.info(
             "WeiboMonitor: WebUI 已保存新 Cookie（验证通过）"
@@ -1482,6 +1458,43 @@ class WeiboMonitor(Star):
         except ValueError:
             match = re.search(r"(\d{2}:\d{2}:\d{2})", text)
             return match.group(1) if match else ""
+
+    def _restore_cookie_state(self):
+        """主配置优先，仅在配置为空时使用同一凭据的备份。"""
+        stored_fingerprint = self._data.get("_cookie_fingerprint", "")
+        if not self._get_cookie_value():
+            backup_cookie = self._data.get("_backup_weibo_cookie", "")
+            if isinstance(backup_cookie, str) and backup_cookie and (
+                not stored_fingerprint
+                or self._cookie_fingerprint(backup_cookie) == stored_fingerprint
+            ):
+                self._set_config("weibo_cookie", backup_cookie)
+                self.plugin_logger.info("WeiboMonitor: 从持久化数据中恢复了微博 Cookie")
+            else:
+                self.plugin_logger.warning(
+                    "WeiboMonitor: 未配置微博 Cookie，微博动态自动监控将暂停；免 Cookie 热搜等独立功能不受此提示影响。"
+                )
+
+        # Cookie 内容变化后必须重新验证，不能沿用旧 Cookie 的健康状态。
+        configured_cookie = self._get_cookie_value()
+        cookie_fingerprint = self._cookie_fingerprint(configured_cookie)
+        if not configured_cookie:
+            self.cookie_health_status = "unconfigured"
+            self.cookie_health_checked_at = ""
+        elif stored_fingerprint != cookie_fingerprint:
+            self.cookie_health_status = "unknown"
+            self.cookie_health_checked_at = ""
+            self._data["_cookie_fingerprint"] = cookie_fingerprint
+            self._data["_cookie_health_status"] = "unknown"
+            self._data["_cookie_health_checked_at"] = ""
+            self._save_data()
+        else:
+            self.cookie_health_status = self._data.get(
+                "_cookie_health_status", "unknown"
+            )
+            self.cookie_health_checked_at = self._data.get(
+                "_cookie_health_checked_at", ""
+            )
 
     def _get_cookie_value(self) -> str:
         """返回去除首尾空白后的 Cookie，避免空白字符串被误判为已配置。"""
@@ -3295,6 +3308,7 @@ class WeiboMonitor(Star):
             "不要在 ID 后添加“: *”或微博 UID，页面会根据选择自动保存接收范围。"
         )
 
+    @filter.permission_type(filter.PermissionType.ADMIN)
     @filter.command("weibo_export")
     async def weibo_export(self, event: AstrMessageEvent):
         """导出当前插件配置"""
@@ -3309,6 +3323,7 @@ class WeiboMonitor(Star):
             self.plugin_logger.error(f"WeiboMonitor: 导出配置失败: {e}")
             yield event.plain_result(f"❌ 导出配置失败: {e}")
 
+    @filter.permission_type(filter.PermissionType.ADMIN)
     @filter.command("weibo_import")
     async def weibo_import(self, event: AstrMessageEvent, config_str: str = ""):
         """从导出的字符串导入配置"""
@@ -3335,38 +3350,36 @@ class WeiboMonitor(Star):
             if not isinstance(new_config, dict):
                 raise ValueError("配置格式不正确")
 
-            # 兼容性合并：保持当前版本已有的键，仅更新导入的键
-            # 即使未来增加了更多配置项，此导入逻辑依然稳健
-            count = 0
-            for key, value in new_config.items():
-                self.config[key] = value
-                count += 1
+            async with self._cookie_lock:
+                previous_cookie = self._get_cookie_value()
+                # 兼容性合并：保持当前版本已有的键，仅更新导入的键
+                # 即使未来增加了更多配置项，此导入逻辑依然稳健
+                count = 0
+                for key, value in new_config.items():
+                    self.config[key] = value
+                    count += 1
 
-            imported_groups = any(group in new_config for group in CONFIG_GROUPS)
-            if not imported_groups and any(
-                key in CONFIG_KEY_GROUPS for key in new_config
-            ):
-                self.config["_config_schema_version"] = 0
-                self._migrate_grouped_config()
-
-            # 尝试重新设置日志（如果配置有变）
-            self.setup_logging()
-
-            # 尝试调用框架的配置保存接口（如果支持）
-            try:
-                if hasattr(self.context, "config_manager") and hasattr(
-                    self.context.config_manager, "save_config"
+                imported_groups = any(group in new_config for group in CONFIG_GROUPS)
+                if not imported_groups and any(
+                    key in CONFIG_KEY_GROUPS for key in new_config
                 ):
-                    self.context.config_manager.save_config()
-            except Exception:
-                pass
+                    self.config["_config_schema_version"] = 0
+                    self._migrate_grouped_config()
 
-            # 兜底：如果导入的配置包含 Cookie，同步写入 _data 持久化文件
-            imported_cookie = self._get_config("weibo_cookie", "")
-            if imported_cookie:
-                self._set_cookie_health_status("unknown")
-                self._data["_backup_weibo_cookie"] = imported_cookie
-                self._save_data()
+                # 尝试重新设置日志（如果配置有变）
+                self.setup_logging()
+
+                saved = await self._save_plugin_config_async("导入配置")
+                imported_cookie = self._get_cookie_value()
+                if not saved:
+                    self._set_config("weibo_cookie", previous_cookie)
+                elif imported_cookie != previous_cookie:
+                    self.cookie_invalid_notified = False
+                    self._data["_backup_weibo_cookie"] = imported_cookie
+                    self._set_cookie_health_status("unknown" if imported_cookie else "unconfigured")
+            if not saved:
+                yield event.plain_result("⚠️ 保存失败，已保留原 Cookie，其他导入项可能仅在内存中生效。")
+                return
 
             yield event.plain_result(
                 f"✅ 成功导入 {count} 项配置！\n"
@@ -3379,55 +3392,24 @@ class WeiboMonitor(Star):
     @filter.command("weibo_verify")
     async def weibo_verify(self, event: AstrMessageEvent):
         """验证当前配置的 Cookie 是否有效"""
-        cookie = self._get_config("weibo_cookie", "")
-        if not cookie:
+        if not self._get_cookie_value():
             yield event.plain_result("❌ 未配置 Cookie。")
             return
-
         yield event.plain_result("🔍 正在验证 Cookie 有效性...")
-        try:
-            resp = await self._request_get(
-                "https://m.weibo.cn/api/config", headers=self.get_headers()
-            )
-            if resp.status_code == 200:
-                data = resp.json()
-                data_obj = data.get("data") or {}
-                login = data_obj.get("login")
-                if login is True:
-                    self._set_cookie_health_status("valid")
-                    user = data_obj.get("user")
-                    if user:
-                        yield event.plain_result(
-                            f"✅ Cookie 有效！\n当前登录用户: {user.get('screen_name')} (UID: {user.get('id')})"
-                        )
-                    else:
-                        uid = data_obj.get("uid")
-                        yield event.plain_result(
-                            f"✅ Cookie 有效！\n已登录但未获取到详细用户信息 (UID: {uid})"
-                        )
-                elif login is False:
-                    self._set_cookie_health_status("invalid")
-                    yield event.plain_result(
-                        "❌ Cookie 已失效或未登录（接口返回 login: false）。"
-                    )
-                else:
-                    self._set_cookie_health_status("error")
-                    yield event.plain_result(
-                        "⚠️ 微博接口返回了无法识别的登录状态，暂时不能判断 Cookie 是否有效，请稍后重试。"
-                    )
-            else:
-                self._set_cookie_health_status("error")
-                yield event.plain_result(
-                    f"⚠️ 暂时无法验证 Cookie，接口状态码: {resp.status_code}。请稍后重试。"
-                )
-        except Exception as e:
-            self._set_cookie_health_status("error")
-            self.plugin_logger.error(f"WeiboMonitor: 验证过程中出现错误: {e}")
-            yield event.plain_result(f"⚠️ 暂时无法验证 Cookie: {e}")
+        result = await self._check_cookie_health()
+        yield event.plain_result(self._verification_message(result))
 
+    @staticmethod
+    def _verification_message(result: Dict[str, Any]) -> str:
+        if not result["verified"]:
+            return "⚠️ " + result["message"]
+        name = result.get("screen_name") or "已登录"
+        return f"✅ Cookie 有效！{name} (UID: {result.get('uid') or '未知'})"
+
+    @filter.permission_type(filter.PermissionType.ADMIN)
     @filter.command("weibo_cookie")
     async def weibo_cookie(self, event: AstrMessageEvent, cookie: str = ""):
-        """更换微博 Cookie 并自动重载插件"""
+        """验证后更换微博 Cookie，立即生效"""
         message_str: str = event.message_str or ""
         if message_str:
             parts = message_str.split(maxsplit=1)
@@ -3446,110 +3428,19 @@ class WeiboMonitor(Star):
         else:
             yield event.plain_result("❌ 无法从输入中解析 Cookie，请粘贴完整凭据。")
             return
-        if parsed_cookie.get("missing"):
-            yield event.plain_result(
-                f"⚠️ Cookie 缺少字段：{', '.join(parsed_cookie['missing'])}，仍将保存并验证。"
-            )
-
-        self._set_config("weibo_cookie", cookie)
-        self.cookie_invalid_notified = False
-        self._set_cookie_health_status("unknown")
-
-        try:
-            if hasattr(self.context, "config_manager") and hasattr(
-                self.context.config_manager, "save_config"
-            ):
-                self.context.config_manager.save_config()
-                saved = True
-            else:
-                saved = False
-        except Exception as e:
-            self.plugin_logger.error(f"WeiboMonitor: 保存配置失败: {e}")
-            saved = False
-
-        # 兜底：将 Cookie 写入 _data 持久化文件，防止框架配置保存失败时丢失。
-        # 只有兜底写盘也失败时才保留 saved=False，避免向用户误报“已持久化”。
-        self._data["_backup_weibo_cookie"] = cookie
-        saved = saved or self._save_data()
-
-        yield event.plain_result("🔄 Cookie 已更新，正在验证有效性...")
-        try:
-            resp = await self._request_get(
-                "https://m.weibo.cn/api/config", headers=self.get_headers()
-            )
-            if resp.status_code == 200:
-                data = resp.json()
-                data_obj = data.get("data") or {}
-                login = data_obj.get("login")
-                if login is True:
-                    self._set_cookie_health_status("valid")
-                    user = data_obj.get("user")
-                    user_info = (
-                        f"当前登录用户: {user.get('screen_name')} (UID: {user.get('id')})"
-                        if user
-                        else f"已登录 (UID: {data_obj.get('uid')})"
-                    )
-                    save_msg = (
-                        "✅ 配置已持久化保存"
-                        if saved
-                        else "⚠️ 配置已更新但未能持久化保存，重启后可能丢失"
-                    )
-                    self.plugin_logger.info(
-                        f"WeiboMonitor: Cookie 已通过命令更换，{save_msg}"
-                    )
-                    next_step = ""
-                    if not self._get_all_subscribed_sessions():
-                        next_step = (
-                            "\n⚠️ 还需在希望接收微博的群聊或私聊执行 /weibo_umo 获取会话 ID，"
-                            "再打开本插件详情页的“订阅分组管理”添加并保存，"
-                            "否则自动检查的微博动态无人接收。"
-                        )
-                    yield event.plain_result(
-                        f"✅ Cookie 更换成功！{user_info}\n{save_msg}\n"
-                        f"{next_step}\n"
-                        f"🔄 正在重载插件..."
-                    )
-                    try:
-                        if hasattr(self.context, "star_loader") and hasattr(
-                            self.context.star_loader, "reload"
-                        ):
-                            self.context.star_loader.reload(
-                                "astrbot_plugin_weibo_cj"
-                            )
-                        elif hasattr(self.context, "reload_plugin"):
-                            self.context.reload_plugin("astrbot_plugin_weibo_cj")
-                        else:
-                            yield event.plain_result(
-                                "⚠️ 无法自动重载插件，请手动在 WebUI 插件管理中点击「重载插件」，或重启 AstrBot。\n💡 新 Cookie 已生效，无需重载亦可正常使用。"
-                            )
-                    except Exception as reload_err:
-                        self.plugin_logger.warning(
-                            f"WeiboMonitor: 自动重载插件失败: {reload_err}"
-                        )
-                        yield event.plain_result(
-                            "⚠️ 自动重载失败，请手动在 WebUI 插件管理中点击「重载插件」。\n💡 新 Cookie 已生效，无需重载亦可正常使用。"
-                        )
-                elif login is False:
-                    self._set_cookie_health_status("invalid")
-                    yield event.plain_result(
-                        "❌ Cookie 已更新但验证失败（接口返回 login: false），请检查 Cookie 是否正确。"
-                    )
-                else:
-                    self._set_cookie_health_status("error")
-                    yield event.plain_result(
-                        "⚠️ Cookie 已更新，但微博接口返回了无法识别的登录状态。新 Cookie 已保存，请稍后使用 /weibo_verify 重试。"
-                    )
-            else:
-                self._set_cookie_health_status("error")
-                yield event.plain_result(
-                    f"⚠️ Cookie 已更新，但暂时无法验证，接口状态码: {resp.status_code}。新 Cookie 已保存，请稍后使用 /weibo_verify 重试。"
-                )
-        except Exception as e:
-            self._set_cookie_health_status("error")
-            self.plugin_logger.error(f"WeiboMonitor: 更换 Cookie 后验证出错: {e}")
-            yield event.plain_result(
-                f"⚠️ Cookie 已更新，但暂时无法完成验证: {e}。请稍后使用 /weibo_verify 重试。"
-            )
+        expected = self._get_cookie_value()
+        yield event.plain_result("🔄 正在验证新 Cookie...")
+        result = await self._verify_cookie_string(cookie)
+        if not result["verified"]:
+            yield event.plain_result(self._verification_message(result) + "，未更换 Cookie。")
+            return
+        if not await self._commit_cookie(cookie, expected):
+            yield event.plain_result("⚠️ 配置已变化或保存失败，请重试。")
+            return
+        message = self._verification_message(result) + "\nCookie 已保存并生效。"
+        if not self._get_all_subscribed_sessions():
+            message += "\n请使用 /weibo_umo 获取会话 ID，并在订阅分组管理中添加接收会话。"
+        yield event.plain_result(message)
 
     def _format_manual_delivery_message(
         self,
@@ -4101,84 +3992,81 @@ class WeiboMonitor(Star):
             "\\n", "\n"
         )
 
-    async def _warmup_cookie(self) -> bool:
-        """访问一次 m.weibo.cn 首页，接收服务器下发的新设备指纹并合并。
-
-        参考 dataabc/weibo-crawler 的 Session 预热：只合并
-        ``_T_WM``/``XSRF-TOKEN`` 等白名单字段，不覆盖 SUB 等登录核心字段。
-        """
-        if self._get_config("enable_cookie_warmup", True) is False:
-            return False
-        cookie = self._get_cookie_value()
-        if not cookie:
-            return False
-        try:
-            warmup_headers = self._build_mobile_headers("")
-            warmup_headers["Accept"] = (
-                "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
-            )
-            resp = await self._request_get(WEIBO_MOBILE_BASE, headers=warmup_headers)
-            if resp.status_code != 200:
+    async def _commit_cookie(self, candidate: str, expected: str) -> bool:
+        """仅提交已验证且未被其他操作替换的 Cookie。"""
+        async with self._cookie_lock:
+            if self._get_cookie_value() != expected:
                 return False
-            set_cookie_values = [
-                value
-                for name, value in resp.headers.multi_items()
-                if str(name).lower() == "set-cookie"
-            ]
-            if not set_cookie_values:
+            self._set_config("weibo_cookie", candidate)
+            saved = False
+            try:
+                saved = await self._save_plugin_config_async("Cookie 更新")
+            finally:
+                if not saved and self._get_cookie_value() == candidate:
+                    self._set_config("weibo_cookie", expected)
+            if not saved or self._get_cookie_value() != candidate:
                 return False
-            merged = merge_cookie_with_set_cookie(cookie, set_cookie_values)
-            if not merged or merged == cookie:
-                return False
-            self._set_config("weibo_cookie", merged)
-            self._data["_backup_weibo_cookie"] = merged
-            self._data["_cookie_fingerprint"] = self._cookie_fingerprint(merged)
-            self._save_data()
-            self._save_plugin_config("Cookie 指纹预热刷新")
-            self.plugin_logger.info(
-                "WeiboMonitor: Cookie 预热成功，已更新服务器下发的设备指纹"
-            )
+            self.cookie_invalid_notified = False
+            self._set_cookie_health_status("valid")
             return True
-        except Exception as e:
-            self.plugin_logger.debug(f"WeiboMonitor: Cookie 预热失败: {e}")
-            return False
 
-    async def _check_cookie_health(self) -> str:
-        """检查 Cookie 健康状态，区分明确失效与临时验证错误。"""
+    async def _warmup_cookie(self, cookie: str) -> str:
+        """仅用 SUB 预热，返回候选值，保留原 Cookie 供验证失败时回退。"""
+        if self._get_config("enable_cookie_warmup", True) is False:
+            return cookie
+        sub = re.search(r"(?:^|;\s*)SUB=([^;]+)", cookie)
+        if not sub:
+            return cookie
         try:
-            resp = await self._request_get(
-                f"{WEIBO_MOBILE_BASE}/api/config", headers=self.get_headers()
-            )
-            if resp.status_code == 200:
-                data = resp.json()
-                login = (data.get("data") or {}).get("login")
-                if login is True:
-                    return "valid"
-                if login is False:
-                    return "invalid"
-                self.plugin_logger.warning(
-                    "WeiboMonitor: Cookie 健康检查响应缺少明确的 login 布尔值"
-                )
-                return "error"
-            self.plugin_logger.warning(
-                f"WeiboMonitor: Cookie 健康检查请求失败，状态码: {resp.status_code}"
-            )
-            return "error"
-        except Exception as e:
-            self.plugin_logger.debug(f"WeiboMonitor: 检查 Cookie 健康状态失败: {e}")
-            return "error"
+            headers = self._build_mobile_headers("")
+            headers["Cookie"] = f"SUB={sub.group(1)}"
+            headers["Accept"] = "text/html,application/xhtml+xml,*/*;q=0.8"
+            resp = await self._request_get(WEIBO_MOBILE_BASE, headers=headers)
+            if (
+                resp.status_code != 200 or resp.history
+                or resp.url.scheme != "https" or resp.url.host != "m.weibo.cn"
+            ):
+                return cookie
+            # 由 CookieJar 过滤过期、删除及域不匹配的字段。
+            values = [
+                f"{item.name}={item.value}"
+                for item in resp.cookies.jar
+                if item.name in COOKIE_WARMUP_MERGE_KEYS
+                and item.path == "/" and item.value and item.value != '""'
+            ]
+            return merge_cookie_with_set_cookie(cookie, values) if values else cookie
+        except Exception as error:
+            self.plugin_logger.debug(f"Cookie 预热失败: {type(error).__name__}")
+            return cookie
+
+    async def _check_cookie_health(self) -> Dict[str, Any]:
+        cookie = self._get_cookie_value()
+        candidate = await self._warmup_cookie(cookie)
+        result = await self._verify_cookie_string(candidate)
+        if candidate != cookie and result["verified"]:
+            if await self._commit_cookie(candidate, cookie):
+                return result
+            self.plugin_logger.warning("Cookie 刷新未保存，重新检查原登录状态")
+        # 新指纹不兼容时，不能直接把原登录态标记为失效。
+        if candidate != cookie and self._get_cookie_value() == cookie:
+            if result["status"] != "error":
+                result = await self._verify_cookie_string(cookie)
+        async with self._cookie_lock:
+            if self._get_cookie_value() != cookie:
+                return {"verified": False, "status": "error", "message": "Cookie 已更换，请重新验证"}
+            self._set_cookie_health_status(result["status"])
+        return result
 
     def _set_cookie_health_status(self, status: str):
         """更新 Cookie 健康状态，供页面展示；状态保存失败不影响监控。"""
         if status not in {"valid", "invalid", "unknown", "error", "unconfigured"}:
             status = "unknown"
         checked_at = self._get_utc8_now().strftime("%Y-%m-%d %H:%M:%S")
-        changed = getattr(
-            self, "cookie_health_status", "unknown"
-        ) != status or not getattr(self, "cookie_health_checked_at", "")
         self.cookie_health_status = status
         self.cookie_health_checked_at = checked_at
-        if changed and hasattr(self, "_data"):
+        if hasattr(self, "_data"):
+            if status == "valid":
+                self._data["_backup_weibo_cookie"] = self._get_cookie_value()
             self._data["_cookie_health_status"] = status
             self._data["_cookie_health_checked_at"] = checked_at
             self._data["_cookie_fingerprint"] = self._cookie_fingerprint(
@@ -4308,11 +4196,7 @@ class WeiboMonitor(Star):
                     elif not self._get_all_subscribed_sessions():
                         self.plugin_logger.debug("WeiboMonitor: 未配置推送目标会话ID")
                     else:
-                        # 先预热 Cookie（服务器可能下发新 _T_WM/XSRF-TOKEN），再检查健康。
-                        await self._warmup_cookie()
-                        # 检查 Cookie 健康
-                        cookie_health_status = await self._check_cookie_health()
-                        self._set_cookie_health_status(cookie_health_status)
+                        cookie_health_status = (await self._check_cookie_health())["status"]
                         if cookie_health_status != "valid":
                             if cookie_health_status == "invalid":
                                 if not self.cookie_invalid_notified:
